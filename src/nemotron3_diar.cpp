@@ -121,6 +121,8 @@ struct nemotron3_diar_context {
     int mode = -1; // -1 offline, else index into hp.s_modes
     ggml_backend_t backend = nullptr, backend_cpu = nullptr;
     ggml_backend_sched_t sched = nullptr;
+    // LayerNorm as one GGML_OP_NORM_AFFINE node; see layer_norm(). Set at init.
+    bool fused_ln = false;
     core_gguf::WeightLoad wl;
     std::vector<uint8_t> meta;
     // weights
@@ -498,7 +500,11 @@ bool load(nemotron3_diar_context* c, const char* path) {
     return true;
 }
 
-ggml_tensor* layer_norm(ggml_context* g, ggml_tensor* x, ggml_tensor* w, ggml_tensor* b) {
+// fused: a single GGML_OP_NORM_AFFINE node instead of NORM + MUL + ADD — two
+// fewer passes over the activations per LayerNorm (63 of them per chunk).
+ggml_tensor* layer_norm(ggml_context* g, ggml_tensor* x, ggml_tensor* w, ggml_tensor* b, bool fused) {
+    if (fused)
+        return ggml_norm_affine(g, x, w, b, 1e-5f);
     return ggml_add(g, ggml_mul(g, ggml_norm(g, x, 1e-5f), w), b);
 }
 
@@ -535,11 +541,11 @@ bool run_chunk(nemotron3_diar_context* c, const std::vector<float>& x_rows, int 
         ggml_set_input(kq_mask_fa);
     }
 
-    ggml_tensor* cur = layer_norm(g, x, c->embed_norm_w, c->embed_norm_b);
+    ggml_tensor* cur = layer_norm(g, x, c->embed_norm_w, c->embed_norm_b, c->fused_ln);
     const float scale = 1.0f / std::sqrt((float)hd);
     for (int il = 0; il < hp.n_layers; il++) {
         const n3d_layer& L = c->layers[il];
-        ggml_tensor* h = layer_norm(g, cur, L.norm1_w, L.norm1_b);
+        ggml_tensor* h = layer_norm(g, cur, L.norm1_w, L.norm1_b, c->fused_ln);
         ggml_tensor* qkv = ggml_mul_mat(g, L.qkv_w, h); // [3d, N]
         const size_t es = ggml_element_size(qkv);
         ggml_tensor* Q = ggml_view_3d(g, qkv, hd, H, N, hd * es, qkv->nb[1], 0);
@@ -567,13 +573,13 @@ bool run_chunk(nemotron3_diar_context* c, const std::vector<float>& x_rows, int 
         }
         o = ggml_add(g, ggml_mul_mat(g, L.o_w, o), L.o_b);
         cur = ggml_add(g, cur, o);
-        h = layer_norm(g, cur, L.norm2_w, L.norm2_b);
+        h = layer_norm(g, cur, L.norm2_w, L.norm2_b, c->fused_ln);
         h = ggml_add(g, ggml_mul_mat(g, L.fc1_w, h), L.fc1_b);
         h = ggml_gelu_erf(g, h);
         h = ggml_add(g, ggml_mul_mat(g, L.fc2_w, h), L.fc2_b);
         cur = ggml_add(g, cur, h);
     }
-    cur = layer_norm(g, cur, c->final_norm_w, c->final_norm_b);
+    cur = layer_norm(g, cur, c->final_norm_w, c->final_norm_b, c->fused_ln);
     ggml_tensor* hh = ggml_add(g, ggml_mul_mat(g, c->enc_proj_w, cur), c->enc_proj_b); // [Hh, N]
 
     // Sub-pixel Conv1d(Hh -> Hh*F, k=3, pad=1) as im2col (F32) + matmul, i.e.
@@ -690,6 +696,25 @@ extern "C" nemotron3_diar_context* nemotron3_diar_init_from_file(const char* pat
     if (!load(c, path)) {
         nemotron3_diar_free(c);
         return nullptr;
+    }
+    {
+        // Fuse LayerNorm on Vulkan, which runs NORM_AFFINE itself for F32
+        // scale/shift (-8 % GPU time, same turns). A backend without the op
+        // would fall back to the CPU and split the graph at every LayerNorm;
+        // the CPU backend has it but is left on the formulation its reference
+        // parity was measured with. CRISPASR_NEMOTRON3_DIAR_LN=split|fused overrides.
+        auto f32 = [](const ggml_tensor* t) { return t && t->type == GGML_TYPE_F32; };
+        bool ln_f32 = f32(c->embed_norm_w) && f32(c->embed_norm_b) && f32(c->final_norm_w) && f32(c->final_norm_b);
+        for (const auto& L : c->layers)
+            ln_f32 = ln_f32 && f32(L.norm1_w) && f32(L.norm1_b) && f32(L.norm2_w) && f32(L.norm2_b);
+        const char* be_name = ggml_backend_name(c->backend);
+        c->fused_ln = ln_f32 && be_name && !std::strncmp(be_name, "Vulkan", 6);
+        if (const char* e = crispasr_env::get("CRISPASR_NEMOTRON3_DIAR_LN")) {
+            if (!std::strcmp(e, "split"))
+                c->fused_ln = false;
+            else if (!std::strcmp(e, "fused"))
+                c->fused_ln = true;
+        }
     }
     ggml_backend_t be[2] = {c->backend, c->backend_cpu};
     const int n_be = c->backend == c->backend_cpu ? 1 : 2;

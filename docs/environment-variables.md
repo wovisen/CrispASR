@@ -1047,6 +1047,10 @@ All three optimisation gates are output-equivalent: the per-stage diff reports
 - `CRISPASR_NEMOTRON3_DIAR_ATTN=flash|manual` — attention kernel. Default:
   flash on the CPU (exact, 11-13 % faster), manual on GPUs (flash is exact
   offline on a T4 but flips a few borderline frames in streaming)
+- `CRISPASR_NEMOTRON3_DIAR_LN=fused|split` — LayerNorm as one `NORM_AFFINE`
+  node or as norm + mul + add. Default: fused on Vulkan (8 % less GPU time,
+  same turns), split elsewhere — a backend without that op would run it on
+  the CPU and split the graph at every LayerNorm
 - `CRISPASR_NEMOTRON3_DIAR_BENCH` — per-stage timings (streaming: graph
   build / encoder compute / mel / embed / cache update) (mel, per-chunk encoder
   graph, speaker-cache updates)
@@ -1426,6 +1430,9 @@ All three optimisation gates are output-equivalent: the per-stage diff reports
 
 - `CRISPASR_SENSEVOICE_BENCH`
 - `CRISPASR_SENSEVOICE_NO_FA`
+- `CRISPASR_SENSEVOICE_LEGACY_GRAPH` — build the original encoder graph: CTC
+  argmax on read-back logits and, on Vulkan, Q/K/V copied per head and the
+  FSMN through two transposes. For A/B against the default copy-free graph
 
 ### Sidon
 

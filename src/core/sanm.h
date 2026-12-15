@@ -71,6 +71,13 @@ struct BlockWeights {
     //   stored with the singleton middle axis squeezed away by the converter.
     ggml_tensor* attn_fsmn_w = nullptr;
 
+    // Optional: the same kernel as F32 (1, n_feat, K, 1) — channels fastest —
+    // with the branch's `+ v` residual folded into the centre tap (K odd). V's
+    // (n_feat, T) memory already is that channels-first layout, so when this is
+    // set the branch is a single depthwise conv: no transposes, no weight cast,
+    // no add. The caller builds it once at load time; see fold_fsmn_kernel().
+    ggml_tensor* attn_fsmn_folded_w = nullptr;
+
     // Positionwise FFN (idim, hidden_units) with biases. Activation is ReLU.
     //   l1.w = (in_size_or_size, hidden);  l1.b = (hidden,)
     //   l2.w = (hidden, in_size_or_size);  l2.b = (in_size_or_size,)
@@ -90,7 +97,23 @@ struct BlockParams {
     // bidirectional encoder with no per-utterance attn mask).
     // When false, use the unfused mul_mat + soft_max_ext + mul_mat path.
     bool flash_attn = false;
+    // With flash_attn: hand Q/K/V to the kernel as strided views of the fused
+    // QKV output instead of copying each into (head_dim, T, n_heads) order —
+    // five copies per block. Only for backends whose flash_attn_ext reads
+    // q/k/v through nb[1..3]; verified on ggml-vulkan.
+    bool strided_heads = false;
 };
+
+// Re-lay a (K, n_feat) FSMN kernel as channels-first (n_feat fastest, then K)
+// with +1 on the centre tap: conv(v, k) + v == conv(v, k'). `src` and `dst`
+// hold K * n_feat floats. K must be odd (symmetric padding).
+static inline void fold_fsmn_kernel(const float* src, float* dst, int K, int n_feat) {
+    for (int c = 0; c < n_feat; c++) {
+        for (int k = 0; k < K; k++) {
+            dst[(size_t)k * n_feat + c] = src[(size_t)c * K + k] + (k == (K - 1) / 2 ? 1.0f : 0.0f);
+        }
+    }
+}
 
 // Build one SANM encoder block. `cur` is (in_size, T). Returns the new
 // (size, T) hidden state. The caller decides whether the attention branch
@@ -115,13 +138,13 @@ static inline ggml_tensor* build_block(ggml_context* ctx0, ggml_tensor* cur, int
     ggml_tensor* x = ggml_norm_affine(ctx0, cur, w.norm1_w, w.norm1_b, eps);
     ggml_tensor* qkv = mm_bias(w.attn_qkv_w, x, w.attn_qkv_b); // (3*n_feat, T)
 
-    // Strided views into qkv — the row stride is `3*n_feat` floats so each
-    // T-row leaves a 2*n_feat gap. The downstream reshape_3d asserts
-    // contiguity, so make each split its own buffer with ggml_cont.
+    // Q, K and V are strided views into qkv — the row stride is `3*n_feat`
+    // floats, so each T-row leaves a 2*n_feat gap.
     const size_t row_bytes = qkv->nb[1];
-    ggml_tensor* Q = ggml_cont(ctx0, ggml_view_2d(ctx0, qkv, n_feat, T, row_bytes, 0));
-    ggml_tensor* K_ = ggml_cont(ctx0, ggml_view_2d(ctx0, qkv, n_feat, T, row_bytes, (size_t)n_feat * sizeof(float)));
-    ggml_tensor* V = ggml_cont(ctx0, ggml_view_2d(ctx0, qkv, n_feat, T, row_bytes, (size_t)2 * n_feat * sizeof(float)));
+    const size_t feat_bytes = (size_t)n_feat * sizeof(float);
+    const bool strided_heads = p.flash_attn && p.strided_heads;
+    // V is copied out either way: the FSMN conv needs it dense.
+    ggml_tensor* V = ggml_cont(ctx0, ggml_view_2d(ctx0, qkv, n_feat, T, row_bytes, 2 * feat_bytes));
 
     // ---- FSMN memory branch (depthwise conv1d on V) ----
     //
@@ -130,7 +153,15 @@ static inline ggml_tensor* build_block(ggml_context* ctx0, ggml_tensor* cur, int
     //       reads it as a 1D-over-time signal with n_feat channels. Weight
     //       reshaped to (K, 1, 1, n_feat). pad_w = (K-1)/2 on each side.
     ggml_tensor* fsmn;
-    {
+    if (w.attn_fsmn_folded_w) {
+        // Channels-first: V (n_feat, T) read in place as (W=T, H=1, C=n_feat),
+        // and the result comes back in the same memory order.
+        ggml_tensor* k4 = ggml_permute(ctx0, w.attn_fsmn_folded_w, 2, 3, 0, 1); // (K, 1, 1, n_feat)
+        ggml_tensor* v4 = ggml_permute(ctx0, ggml_reshape_4d(ctx0, V, n_feat, T, 1, 1), 2, 0, 1, 3);
+        ggml_tensor* y = ggml_conv_2d_dw_direct(ctx0, k4, v4, 1, 1, (K - 1) / 2, 0, 1, 1);
+        y = ggml_permute(ctx0, y, 1, 2, 0, 3); // (n_feat, T, 1, 1), dense
+        fsmn = ggml_reshape_2d(ctx0, y, n_feat, T);
+    } else {
         ggml_tensor* w4 = ggml_cast(ctx0, w.attn_fsmn_w, GGML_TYPE_F32);
         w4 = ggml_reshape_4d(ctx0, w4, K, 1, 1, n_feat);
 
@@ -143,14 +174,29 @@ static inline ggml_tensor* build_block(ggml_context* ctx0, ggml_tensor* cur, int
     }
 
     // ---- Multi-head self-attention ----
-    Q = ggml_reshape_3d(ctx0, Q, hd, n_heads, T);
-    K_ = ggml_reshape_3d(ctx0, K_, hd, n_heads, T);
-    ggml_tensor* V_h = ggml_reshape_3d(ctx0, V, hd, n_heads, T);
-
-    // Permute so head_dim stays fast, T becomes the "rows" axis per head.
-    Q = ggml_cont(ctx0, ggml_permute(ctx0, Q, 0, 2, 1, 3));   // (hd, T, n_heads)
-    K_ = ggml_cont(ctx0, ggml_permute(ctx0, K_, 0, 2, 1, 3)); // (hd, T, n_heads)
-    V_h = ggml_cont(ctx0, ggml_permute(ctx0, V_h, 0, 2, 1, 3));
+    // Each of Q/K/V becomes (hd, T, n_heads): head_dim stays fast, T is the
+    // "rows" axis per head.
+    ggml_tensor *Q, *K_, *V_h;
+    if (strided_heads) {
+        // The head split and the permute are both just strides over qkv.
+        auto heads = [&](ggml_tensor* base, size_t row_stride, size_t offset) {
+            ggml_tensor* t = ggml_view_3d(ctx0, base, hd, n_heads, T, (size_t)hd * sizeof(float), row_stride, offset);
+            return ggml_permute(ctx0, t, 0, 2, 1, 3);
+        };
+        Q = heads(qkv, row_bytes, 0);
+        K_ = heads(qkv, row_bytes, feat_bytes);
+        V_h = heads(V, V->nb[1], 0);
+    } else {
+        // reshape_3d asserts contiguity, so each split gets its own buffer.
+        Q = ggml_cont(ctx0, ggml_view_2d(ctx0, qkv, n_feat, T, row_bytes, 0));
+        K_ = ggml_cont(ctx0, ggml_view_2d(ctx0, qkv, n_feat, T, row_bytes, feat_bytes));
+        Q = ggml_reshape_3d(ctx0, Q, hd, n_heads, T);
+        K_ = ggml_reshape_3d(ctx0, K_, hd, n_heads, T);
+        V_h = ggml_reshape_3d(ctx0, V, hd, n_heads, T);
+        Q = ggml_cont(ctx0, ggml_permute(ctx0, Q, 0, 2, 1, 3));
+        K_ = ggml_cont(ctx0, ggml_permute(ctx0, K_, 0, 2, 1, 3));
+        V_h = ggml_cont(ctx0, ggml_permute(ctx0, V_h, 0, 2, 1, 3));
+    }
 
     ggml_tensor* attn;
     if (p.flash_attn) {

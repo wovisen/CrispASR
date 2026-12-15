@@ -119,6 +119,7 @@ struct sensevoice_enc_block {
     ggml_tensor *attn_qkv_w = nullptr, *attn_qkv_b = nullptr;
     ggml_tensor *attn_out_w = nullptr, *attn_out_b = nullptr;
     ggml_tensor* attn_fsmn_w = nullptr;
+    ggml_tensor* attn_fsmn_folded_w = nullptr; // derived at load, see core_sanm::BlockWeights
     ggml_tensor *ffn_l1_w = nullptr, *ffn_l1_b = nullptr;
     ggml_tensor *ffn_l2_w = nullptr, *ffn_l2_b = nullptr;
 };
@@ -145,6 +146,10 @@ struct sensevoice_model {
     ggml_backend_buffer_t buf_cpu = nullptr;
     std::map<std::string, ggml_tensor*> tensors;
 
+    // Weights derived at load time (the folded FSMN kernels), not in the GGUF.
+    ggml_context* derived_ctx = nullptr;
+    ggml_backend_buffer_t derived_buf = nullptr;
+
     // Sinusoidal PE precomputed at load time. Depth = input_size = 560.
     std::vector<float> enc_pe;
     int enc_pe_max_T = 0;
@@ -167,6 +172,11 @@ struct sensevoice_context {
     int n_threads = 4;
 
     bool enc_flash_attn = true;
+    // Feed flash-attn strided views of the fused QKV output (see
+    // core_sanm::BlockParams::strided_heads). Set at init from the backend.
+    bool enc_strided_heads = false;
+    // Take the greedy-CTC argmax inside the graph rather than on read-back logits.
+    bool ctc_graph_argmax = true;
     std::string requested_stage;
 
     int beam_size = 1;       // CTC beam search (1 = greedy)
@@ -311,6 +321,44 @@ static bool sensevoice_load_model(sensevoice_model& model, sensevoice_vocab& voc
     return true;
 }
 
+// Build the channels-first, residual-folded copy of every block's FSMN kernel
+// (core_sanm::BlockWeights::attn_fsmn_folded_w). 70 * 512 * 11 floats ≈ 1.6 MB.
+// Any failure just leaves the blocks on the original kernel.
+static void sensevoice_fold_fsmn_kernels(sensevoice_model& model, ggml_backend_t backend) {
+    const int K = (int)model.hparams.sanm_kernel;
+    const int C = (int)model.hparams.d_model;
+    const size_t n_blocks = model.enc.blocks.size();
+    if (K % 2 == 0 || n_blocks == 0)
+        return;
+    for (const auto& b : model.enc.blocks) {
+        if (!b.attn_fsmn_w || b.attn_fsmn_w->ne[0] != K || ggml_nelements(b.attn_fsmn_w) != (int64_t)K * C)
+            return;
+    }
+
+    ggml_init_params ip = {ggml_tensor_overhead() * n_blocks, nullptr, true};
+    model.derived_ctx = ggml_init(ip);
+    if (!model.derived_ctx)
+        return;
+    std::vector<ggml_tensor*> folded(n_blocks);
+    for (auto& t : folded)
+        t = ggml_new_tensor_4d(model.derived_ctx, GGML_TYPE_F32, 1, C, K, 1);
+    model.derived_buf = ggml_backend_alloc_ctx_tensors(model.derived_ctx, backend);
+    if (!model.derived_buf) {
+        ggml_free(model.derived_ctx);
+        model.derived_ctx = nullptr;
+        return;
+    }
+
+    std::vector<float> dst((size_t)K * C);
+    for (size_t i = 0; i < n_blocks; i++) {
+        auto& b = model.enc.blocks[i];
+        const std::vector<float> src = core_cpu::to_f32(b.attn_fsmn_w);
+        core_sanm::fold_fsmn_kernel(src.data(), dst.data(), K, C);
+        ggml_backend_tensor_set(folded[i], dst.data(), 0, dst.size() * sizeof(float));
+        b.attn_fsmn_folded_w = folded[i];
+    }
+}
+
 // ===========================================================================
 // Frontend — kaldi-fbank + LFR
 // ===========================================================================
@@ -362,15 +410,25 @@ static std::vector<float> sensevoice_compute_features(sensevoice_context* ctx, c
 // Build encoder graph: prepend 4 query embeds, run 70 SANM blocks, CTC head.
 // ===========================================================================
 
-static ggml_tensor* maybe_snap(ggml_context* ctx0, ggml_cgraph* gf, ggml_tensor* t, const char* name) {
+// Side-output a named DUP for sensevoice_extract_stage. Plain transcription
+// passes snap=false: nothing reads the 73 copies, and each one is an extra
+// buffer and dispatch on the GPU.
+static ggml_tensor* maybe_snap(ggml_context* ctx0, ggml_cgraph* gf, ggml_tensor* t, const char* name, bool snap) {
+    if (!snap) {
+        return t;
+    }
     ggml_tensor* s = ggml_dup(ctx0, t);
     ggml_set_name(s, name);
     ggml_build_forward_expand(gf, s);
     return t;
 }
 
-static ggml_cgraph* sensevoice_build_graph(sensevoice_context* ctx, int T_lfr, int T_total,
-                                           ggml_context* arena_ctx = nullptr) {
+// snap_stages : emit the named per-stage copies sensevoice_extract_stage reads.
+// ctc_argmax  : end the graph in "ctc_ids", the per-frame argmax (I32, T_total),
+//               so greedy decoding reads back T_total ints instead of the
+//               vocab*T_total logits — ~30 MB per 18 s slice off the GPU.
+static ggml_cgraph* sensevoice_build_graph(sensevoice_context* ctx, int T_lfr, int T_total, ggml_context* arena_ctx,
+                                           bool snap_stages, bool ctc_argmax) {
     // T_total = T_lfr + 4 (the four prepended query embeds).
     const auto& hp = ctx->model.hparams;
     const int D_in = (int)hp.input_size;
@@ -402,7 +460,7 @@ static ggml_cgraph* sensevoice_build_graph(sensevoice_context* ctx, int T_lfr, i
 
     // Concat: [query_embeds, mel_in] → (D_in, T_total).
     ggml_tensor* cur = ggml_concat(ctx0, query_embeds, mel_in, /*dim*/ 1);
-    cur = maybe_snap(ctx0, gf, cur, "encoder_input");
+    cur = maybe_snap(ctx0, gf, cur, "encoder_input", snap_stages);
 
     // SenseVoiceEncoderSmall.forward: xs *= sqrt(d_model), then add PE.
     cur = ggml_scale(ctx0, cur, std::sqrt((float)D));
@@ -423,6 +481,7 @@ static ggml_cgraph* sensevoice_build_graph(sensevoice_context* ctx, int T_lfr, i
         w.attn_out_w = src.attn_out_w;
         w.attn_out_b = src.attn_out_b;
         w.attn_fsmn_w = src.attn_fsmn_w;
+        w.attn_fsmn_folded_w = src.attn_fsmn_folded_w;
         w.ffn_l1_w = src.ffn_l1_w;
         w.ffn_l1_b = src.ffn_l1_b;
         w.ffn_l2_w = src.ffn_l2_w;
@@ -435,26 +494,33 @@ static ggml_cgraph* sensevoice_build_graph(sensevoice_context* ctx, int T_lfr, i
         p.kernel = K;
         p.ln_eps = hp.enc_ln_eps;
         p.flash_attn = ctx->enc_flash_attn;
+        p.strided_heads = ctx->enc_strided_heads;
         const bool attn_residual = (p.in_size == p.size);
         cur = core_sanm::build_block(ctx0, cur, T_total, w, p, attn_residual);
 
         char nm[32];
         std::snprintf(nm, sizeof(nm), "encoder_layer_%d", i);
-        cur = maybe_snap(ctx0, gf, cur, nm);
+        cur = maybe_snap(ctx0, gf, cur, nm, snap_stages);
 
         if (i == n_base - 1) {
             cur = ggml_norm_affine(ctx0, cur, ctx->model.enc.after_norm_w, ctx->model.enc.after_norm_b, hp.enc_ln_eps);
-            cur = maybe_snap(ctx0, gf, cur, "encoder_main_out");
+            cur = maybe_snap(ctx0, gf, cur, "encoder_main_out", snap_stages);
         }
     }
     cur = ggml_norm_affine(ctx0, cur, ctx->model.enc.tp_norm_w, ctx->model.enc.tp_norm_b, hp.enc_ln_eps);
-    cur = maybe_snap(ctx0, gf, cur, "encoder_output");
+    cur = maybe_snap(ctx0, gf, cur, "encoder_output", snap_stages);
 
     // CTC head: logits = ctc_w @ enc_out + ctc_b. Result (vocab, T_total).
     ggml_tensor* logits = ggml_mul_mat(ctx0, ctx->model.ctc_w, cur);
     logits = ggml_add(ctx0, logits, ctx->model.ctc_b);
     ggml_set_name(logits, "ctc_logits");
-    ggml_build_forward_expand(gf, logits);
+    if (ctc_argmax) {
+        ggml_tensor* ids = ggml_argmax(ctx0, logits);
+        ggml_set_name(ids, "ctc_ids");
+        ggml_build_forward_expand(gf, ids);
+    } else {
+        ggml_build_forward_expand(gf, logits);
+    }
 
     (void)vocab;
     if (!arena_ctx)
@@ -519,10 +585,25 @@ static std::vector<float> sensevoice_gather_query_rows(sensevoice_context* ctx, 
 // CTC greedy decode + SentencePiece-piece detokenize
 // ===========================================================================
 
-static std::vector<int32_t> sensevoice_ctc_greedy(const float* logits, int T_total, int vocab, int blank_id) {
+// Collapse per-frame best ids: drop repeats, then blanks.
+static std::vector<int32_t> sensevoice_ctc_collapse(const int32_t* best_ids, int T_total, int blank_id) {
     std::vector<int32_t> kept;
     kept.reserve(T_total);
     int32_t prev = -1;
+    for (int t = 0; t < T_total; t++) {
+        const int32_t best = best_ids[t];
+        if (best != prev) {
+            prev = best;
+            if (best != (int32_t)blank_id) {
+                kept.push_back(best);
+            }
+        }
+    }
+    return kept;
+}
+
+static std::vector<int32_t> sensevoice_ctc_greedy(const float* logits, int T_total, int vocab, int blank_id) {
+    std::vector<int32_t> best_ids((size_t)T_total);
     for (int t = 0; t < T_total; t++) {
         const float* row = logits + (size_t)t * vocab;
         int best = 0;
@@ -533,14 +614,9 @@ static std::vector<int32_t> sensevoice_ctc_greedy(const float* logits, int T_tot
                 best = v;
             }
         }
-        if (best != prev) {
-            prev = best;
-            if (best != (int32_t)blank_id) {
-                kept.push_back(best);
-            }
-        }
+        best_ids[(size_t)t] = best;
     }
-    return kept;
+    return sensevoice_ctc_collapse(best_ids.data(), T_total, blank_id);
 }
 
 // SentencePiece detokenise: each piece is a UTF-8 string that may start
@@ -609,7 +685,13 @@ static std::string sensevoice_transcribe_impl(sensevoice_context* ctx, const flo
         query_rows = sensevoice_gather_query_rows(ctx, language, use_itn);
     }
 
+    // Greedy decoding only needs the per-frame argmax, which the graph can
+    // produce itself; beam search and stage dumps need the logits.
+    const bool want_stage = stage_out && stage_name;
+    const bool ctc_argmax = ctx->ctc_graph_argmax && !want_stage && ctx->beam_size <= 1;
+
     std::vector<float> logits;
+    std::vector<int32_t> best_ids;
     {
         sensevoice_bench_stage s("encoder+ctc");
 
@@ -622,7 +704,7 @@ static std::string sensevoice_transcribe_impl(sensevoice_context* ctx, const flo
         ctx->cached_gf_meta.assign(ctx->compute_meta.size(), 0);
         ggml_init_params ip = {ctx->cached_gf_meta.size(), ctx->cached_gf_meta.data(), true};
         ctx->cached_gf_ctx = ggml_init(ip);
-        ggml_cgraph* gf = sensevoice_build_graph(ctx, T_lfr, T_total, ctx->cached_gf_ctx);
+        ggml_cgraph* gf = sensevoice_build_graph(ctx, T_lfr, T_total, ctx->cached_gf_ctx, want_stage, ctc_argmax);
         ctx->cached_gf = gf;
         ctx->cached_gf_T_lfr = T_lfr;
 
@@ -654,19 +736,27 @@ static std::string sensevoice_transcribe_impl(sensevoice_context* ctx, const flo
             }
         }
 
-        ggml_tensor* out = ggml_graph_get_tensor(gf, "ctc_logits");
-        const int vocab = (int)hp.vocab_size;
-        logits.assign((size_t)vocab * (size_t)T_total, 0.0f);
-        ggml_backend_tensor_get(out, logits.data(), 0, logits.size() * sizeof(float));
+        if (ctc_argmax) {
+            ggml_tensor* out = ggml_graph_get_tensor(gf, "ctc_ids");
+            best_ids.assign((size_t)T_total, 0);
+            ggml_backend_tensor_get(out, best_ids.data(), 0, best_ids.size() * sizeof(int32_t));
+        } else {
+            ggml_tensor* out = ggml_graph_get_tensor(gf, "ctc_logits");
+            const int vocab = (int)hp.vocab_size;
+            logits.assign((size_t)vocab * (size_t)T_total, 0.0f);
+            ggml_backend_tensor_get(out, logits.data(), 0, logits.size() * sizeof(float));
 
-        if (stage_out && stage_name && std::strcmp(stage_name, "ctc_logits") == 0) {
-            *stage_out = logits;
-            return "";
+            if (want_stage && std::strcmp(stage_name, "ctc_logits") == 0) {
+                *stage_out = logits;
+                return "";
+            }
         }
     }
 
     std::vector<int32_t> ids;
-    if (ctx->beam_size > 1) {
+    if (ctc_argmax) {
+        ids = sensevoice_ctc_collapse(best_ids.data(), T_total, (int)hp.blank_id);
+    } else if (ctx->beam_size > 1) {
         // CTC prefix beam search with optional gamma pruning.
         // Convert raw logits to log-softmax first.
         const int V = (int)hp.vocab_size;
@@ -744,6 +834,28 @@ extern "C" sensevoice_context* sensevoice_init_from_file(const char* path, sense
             ctx->enc_flash_attn = false;
     }
 
+    // Copy-free encoder graph: argmax in the graph and, on Vulkan, strided
+    // Q/K/V into flash-attn plus the channels-first FSMN.
+    // CRISPASR_SENSEVOICE_LEGACY_GRAPH=1 restores the original graph (A/B and
+    // bisecting).
+    bool legacy_graph = false;
+    if (const char* s = crispasr_env::get("CRISPASR_SENSEVOICE_LEGACY_GRAPH"))
+        legacy_graph = *s && *s != '0';
+    ctx->ctc_graph_argmax = !legacy_graph;
+    if (!legacy_graph) {
+        // Vulkan only. There the copies are ~8 % of a slice and the result
+        // matches the original graph to rounding (cos 1.0, no CTC frame
+        // changes). On the CPU backend nothing measurable is saved, and a
+        // rounding-level change is not harmless: mul_mat quantizes the
+        // activations to the weight type (Q8_0), which can turn it into a
+        // different token on a borderline frame.
+        const char* be_name = ggml_backend_name(ctx->backend);
+        if (be_name && std::strncmp(be_name, "Vulkan", 6) == 0) {
+            ctx->enc_strided_heads = true;
+            sensevoice_fold_fsmn_kernels(ctx->model, ctx->backend);
+        }
+    }
+
     if (params.verbosity >= 1) {
         std::fprintf(stderr, "sensevoice: loaded %s  (enc %u + tp %u blocks, vocab %u, fa=%s)\n", path,
                      ctx->model.hparams.n_blocks_base, ctx->model.hparams.n_blocks_tp, ctx->model.hparams.vocab_size,
@@ -773,6 +885,10 @@ extern "C" void sensevoice_free(sensevoice_context* ctx) {
         core_gguf::release_weight_buffer(ctx->model.buf_cpu);
     if (ctx->model.ctx)
         ggml_free(ctx->model.ctx);
+    if (ctx->model.derived_buf)
+        ggml_backend_buffer_free(ctx->model.derived_buf);
+    if (ctx->model.derived_ctx)
+        ggml_free(ctx->model.derived_ctx);
     if (ctx->backend)
         ggml_backend_free(ctx->backend);
     if (ctx->backend_cpu && ctx->backend_cpu != ctx->backend)
